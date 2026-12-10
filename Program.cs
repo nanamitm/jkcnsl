@@ -1084,7 +1084,7 @@ namespace jkcnsl
                         if (watchReceived)
                         {
                             WatchSessionResult message = jsWatchSessionResult.ReadValue(watchBuf, 0, watchCount);
-                            switch (message.type)
+                            switch (message?.type)
                             {
                                 case "disconnect":
                                 case "reconnect":
@@ -1095,7 +1095,7 @@ namespace jkcnsl
                                 case "error":
                                     Trace.WriteLine("error");
                                     {
-                                        WatchSessionResultError error = jsWatchSessionResultForError.ReadValue(watchBuf, 0, watchCount).data;
+                                        WatchSessionResultError error = jsWatchSessionResultForError.ReadValue(watchBuf, 0, watchCount)?.data;
                                         if (error != null)
                                         {
                                             Trace.WriteLine(Encoding.UTF8.GetString(watchBuf, 0, watchCount));
@@ -1114,7 +1114,7 @@ namespace jkcnsl
                                     Trace.WriteLine("messageServer");
                                     // メッセージサーバの接続先情報
                                     {
-                                        WatchSessionResultMessageServer messageServer = jsWatchSessionResultForMessageServer.ReadValue(watchBuf, 0, watchCount).data;
+                                        WatchSessionResultMessageServer messageServer = jsWatchSessionResultForMessageServer.ReadValue(watchBuf, 0, watchCount)?.data;
                                         if (messageServer != null)
                                         {
                                             if (messageServer.vposBaseTime != null && vposBaseUnixTime <= TimeSpan.Zero)
@@ -1152,10 +1152,10 @@ namespace jkcnsl
                                 case "seat":
                                     Trace.WriteLine("seat");
                                     {
-                                        WatchSessionResultSeat seat = jsWatchSessionResultForSeat.ReadValue(watchBuf, 0, watchCount).data;
+                                        WatchSessionResultSeat seat = jsWatchSessionResultForSeat.ReadValue(watchBuf, 0, watchCount)?.data;
                                         if (seat != null)
                                         {
-                                            keepSeatIntervalSec = Math.Min((int)seat.keepIntervalSec, 1000);
+                                            keepSeatIntervalSec = Math.Min((int)(seat.keepIntervalSec ?? 0), 1000);
                                             keepSeatTick = Environment.TickCount & int.MaxValue;
                                         }
                                     }
@@ -1163,7 +1163,7 @@ namespace jkcnsl
                                 case "serverTime":
                                     Trace.WriteLine("serverTime");
                                     {
-                                        WatchSessionResultServerTime serverTime = jsWatchSessionResultForServerTime.ReadValue(watchBuf, 0, watchCount).data;
+                                        WatchSessionResultServerTime serverTime = jsWatchSessionResultForServerTime.ReadValue(watchBuf, 0, watchCount)?.data;
                                         if (serverTime != null && serverTime.currentMs != null)
                                         {
                                             DateTime d;
@@ -1529,7 +1529,7 @@ namespace jkcnsl
                         if (watchReceived)
                         {
                             WatchSessionResult message = jsWatchSessionResult.ReadValue(watchBuf, 0, watchCount);
-                            switch (message.type)
+                            switch (message?.type)
                             {
                                 case "disconnect":
                                 case "reconnect":
@@ -1540,7 +1540,7 @@ namespace jkcnsl
                                 case "error":
                                     Trace.WriteLine("error");
                                     {
-                                        WatchSessionResultError error = jsWatchSessionResultForError.ReadValue(watchBuf, 0, watchCount).data;
+                                        WatchSessionResultError error = jsWatchSessionResultForError.ReadValue(watchBuf, 0, watchCount)?.data;
                                         if (error != null)
                                         {
                                             Trace.WriteLine(Encoding.UTF8.GetString(watchBuf, 0, watchCount));
@@ -1569,7 +1569,7 @@ namespace jkcnsl
                                     Trace.WriteLine("room");
                                     if (!commentConnected)
                                     {
-                                        WatchSessionResultRoom room = jsWatchSessionResultForRoom.ReadValue(watchBuf, 0, watchCount).data;
+                                        WatchSessionResultRoom room = jsWatchSessionResultForRoom.ReadValue(watchBuf, 0, watchCount)?.data;
                                         if (room != null)
                                         {
                                             // 適当なタグをでっちあげてxmlに変換
@@ -1621,10 +1621,10 @@ namespace jkcnsl
                                 case "seat":
                                     Trace.WriteLine("seat");
                                     {
-                                        WatchSessionResultSeat seat = jsWatchSessionResultForSeat.ReadValue(watchBuf, 0, watchCount).data;
+                                        WatchSessionResultSeat seat = jsWatchSessionResultForSeat.ReadValue(watchBuf, 0, watchCount)?.data;
                                         if (seat != null)
                                         {
-                                            keepSeatIntervalSec = Math.Min((int)seat.keepIntervalSec, 1000);
+                                            keepSeatIntervalSec = Math.Min((int)(seat.keepIntervalSec ?? 0), 1000);
                                             keepSeatTick = Environment.TickCount & int.MaxValue;
                                         }
                                     }
@@ -1632,7 +1632,7 @@ namespace jkcnsl
                                 case "serverTime":
                                     Trace.WriteLine("serverTime");
                                     {
-                                        WatchSessionResultServerTime serverTime = jsWatchSessionResultForServerTime.ReadValue(watchBuf, 0, watchCount).data;
+                                        WatchSessionResultServerTime serverTime = jsWatchSessionResultForServerTime.ReadValue(watchBuf, 0, watchCount)?.data;
                                         if (serverTime != null && serverTime.currentMs != null)
                                         {
                                             DateTime d;
@@ -1654,9 +1654,9 @@ namespace jkcnsl
                         {
                             // jsonをxmlに変換(もっと賢い方法ありそうだが属性の順序など維持したいので…)
                             CommentSessionResult message = jsCommentSessionResult.ReadValue(commentBuf, 0, commentCount);
-                            if (message.chat != null && serverUnixTime > TimeSpan.Zero)
+                            if (message?.chat != null && serverUnixTime > TimeSpan.Zero)
                             {
-                                TimeSpan at = TimeSpan.FromSeconds((long)message.chat.date) + TimeSpan.FromMicroseconds((long)message.chat.date_usec);
+                                TimeSpan at = TimeSpan.FromSeconds((long)(message.chat.date ?? 0)) + TimeSpan.FromMicroseconds((long)(message.chat.date_usec ?? 0));
 
                                 if (!wroteLiveChat && at >= serverUnixTime)
                                 {
@@ -1707,31 +1707,31 @@ namespace jkcnsl
                                 {
                                     ResponseLines.Add(("-<chat" +
                                         (message.chat.thread != null ? " thread=\"" + HtmlEncodeAmpLtGt(message.chat.thread, true) + "\"" : "") +
-                                        " no=\"" + (long)message.chat.no +
-                                        "\" vpos=\"" + (long)message.chat.vpos +
+                                        " no=\"" + (long)(message.chat.no ?? 0) +
+                                        "\" vpos=\"" + (long)(message.chat.vpos ?? 0) +
                                         "\" date=\"" + (long)at.TotalSeconds +
                                         "\" date_usec=\"" + (at.Milliseconds * 1000 + at.Microseconds) + "\"" +
                                         (message.chat.mail != null && message.chat.mail.Length > 0 ? " mail=\"" + HtmlEncodeAmpLtGt(message.chat.mail, true) + "\"" : "") +
-                                        (message.chat.yourpost != 0 ? " yourpost=\"" + (long)message.chat.yourpost + "\"" : "") +
+                                        ((message.chat.yourpost ?? 0) != 0 ? " yourpost=\"" + (long)(message.chat.yourpost ?? 0) + "\"" : "") +
                                         (userIdPos >= 0 ? " user_id=\"" + HtmlEncodeAmpLtGt(message.chat.user_id.Substring(userIdPos), true) + "\"" : "") +
-                                        (message.chat.premium != 0 ? " premium=\"" + (long)message.chat.premium + "\"" : "") +
-                                        (message.chat.anonymity != 0 ? " anonymity=\"" + (long)message.chat.anonymity + "\"" : "") +
+                                        ((message.chat.premium ?? 0) != 0 ? " premium=\"" + (long)(message.chat.premium ?? 0) + "\"" : "") +
+                                        ((message.chat.anonymity ?? 0) != 0 ? " anonymity=\"" + (long)(message.chat.anonymity ?? 0) + "\"" : "") +
                                         // NX-Jikkyoは過去ログAPIの形式にする。他はさしあたりx_refuge属性をつける
                                         (userIdPos > 0 ? "" : isNxJikkyo ? " nx_jikkyo=\"1\"" : (!suppressXRefuge ? " x_refuge=\"1\"" : "")) +
                                         ">" + HtmlEncodeAmpLtGt(message.chat.content ?? "") + "</chat>").Replace("\n", "&#10;").Replace("\r", "&#13;"));
                                 }
                             }
-                            if (message.thread != null)
+                            if (message?.thread != null)
                             {
-                                ResponseLines.Add(("-<thread resultcode=\"" + (long)message.thread.resultcode + "\"" +
+                                ResponseLines.Add(("-<thread resultcode=\"" + (long)(message.thread.resultcode ?? 0) + "\"" +
                                     (message.thread.thread != null ? " thread=\"" + HtmlEncodeAmpLtGt(message.thread.thread, true) + "\"" : "") +
-                                    " revision=\"" + (long)message.thread.revision +
-                                    "\" server_time=\"" + (long)message.thread.server_time +
-                                    "\" last_res=\"" + (long)message.thread.last_res + "\"" +
+                                    " revision=\"" + (long)(message.thread.revision ?? 0) +
+                                    "\" server_time=\"" + (long)(message.thread.server_time ?? 0) +
+                                    "\" last_res=\"" + (long)(message.thread.last_res ?? 0) + "\"" +
                                     (message.thread.ticket != null ? " ticket=\"" + HtmlEncodeAmpLtGt(message.thread.ticket, true) + "\"" : "") +
                                     (!suppressXRefuge ? " x_refuge=\"1\"" : "") +
                                     ">" + HtmlEncodeAmpLtGt(message.thread.content ?? "") + "</thread>").Replace("\n", "&#10;").Replace("\r", "&#13;"));
-                                serverUnixTime = TimeSpan.FromSeconds((long)message.thread.server_time);
+                                serverUnixTime = TimeSpan.FromSeconds((long)(message.thread.server_time ?? 0));
                                 serverUnixTimeTick = Environment.TickCount & int.MaxValue;
                                 if (suppressXRefuge)
                                 {

@@ -107,7 +107,7 @@ namespace jkcnsl
 
     public class WatchSessionResultSeat
     {
-        public double keepIntervalSec { get; set; }
+        public double? keepIntervalSec { get; set; }
     }
 
     public class WatchSessionResultRoomMessageServer
@@ -124,26 +124,26 @@ namespace jkcnsl
 
     public class CommentSessionResultChat
     {
-        public double anonymity { get; set; }
+        public double? anonymity { get; set; }
         public string content { get; set; }
-        public double date { get; set; }
-        public double date_usec { get; set; }
+        public double? date { get; set; }
+        public double? date_usec { get; set; }
         public string mail { get; set; }
-        public double no { get; set; }
-        public double premium { get; set; }
+        public double? no { get; set; }
+        public double? premium { get; set; }
         public string thread { get; set; }
         public string user_id { get; set; }
-        public double vpos { get; set; }
-        public double yourpost { get; set; }
+        public double? vpos { get; set; }
+        public double? yourpost { get; set; }
     }
 
     public class CommentSessionResultThread
     {
         public string content { get; set; }
-        public double last_res { get; set; }
-        public double resultcode { get; set; }
-        public double revision { get; set; }
-        public double server_time { get; set; }
+        public double? last_res { get; set; }
+        public double? resultcode { get; set; }
+        public double? revision { get; set; }
+        public double? server_time { get; set; }
         public string thread { get; set; }
         public string ticket { get; set; }
     }
