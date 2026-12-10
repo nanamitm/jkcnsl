@@ -112,7 +112,14 @@ namespace jkcnsl
             {
                 // Observe every attempt, including another connection that may
                 // have succeeded at the same time. Only the winner stays open.
-                attemptsCts.Cancel();
+                try
+                {
+                    attemptsCts.Cancel();
+                }
+                catch
+                {
+                    // A cancellation callback error must not skip disposing losing streams or leak the winner.
+                }
                 foreach (Task<Stream> attempt in attempts)
                 {
                     try
