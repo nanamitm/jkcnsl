@@ -98,7 +98,19 @@ namespace jkcnsl
             }
 #endif
             Process parentProcess = null;
-            var cleanup = () => { };
+            string unixPipePath = null;
+            void cleanup()
+            {
+                string path = Interlocked.Exchange(ref unixPipePath, null);
+                if (path != null)
+                {
+                    try
+                    {
+                        File.Delete(path);
+                    }
+                    catch { }
+                }
+            }
             var commands = new BlockingCollection<string>();
             string pipeName = null;
             bool intermittent = false;
@@ -110,7 +122,6 @@ namespace jkcnsl
                     try
                     {
                         parentProcess = Process.GetProcessById(int.Parse(args[++i]));
-                        parentProcess.EnableRaisingEvents = true;
                         parentProcess.Exited += (sender, e) =>
                         {
                             // 非常時なので雑に落とす
@@ -118,6 +129,13 @@ namespace jkcnsl
                             cleanup();
                             Environment.Exit(1);
                         };
+                        parentProcess.EnableRaisingEvents = true;
+                        if (parentProcess.HasExited)
+                        {
+                            Trace.WriteLine("Parent process exited!");
+                            cleanup();
+                            Environment.Exit(1);
+                        }
                     }
                     catch (Exception e)
                     {
@@ -155,15 +173,15 @@ namespace jkcnsl
                     // 前回と同じ投稿を拒否する
                     _postDropDuplicate = true;
                 }
-                else if (args[i] == "--post-interval" && i + 1 < args.Length)
+                else if (args[i] == "--post-interval" && i + 1 < args.Length && int.TryParse(args[i + 1], out _postIntervalMsec) && _postIntervalMsec >= 0)
                 {
                     // 投稿間隔を制限する
-                    int.TryParse(args[++i], out _postIntervalMsec);
+                    i++;
                 }
-                else if (args[i] == "--post-maxlen" && i + 1 < args.Length)
+                else if (args[i] == "--post-maxlen" && i + 1 < args.Length && int.TryParse(args[i + 1], out _postMaxlen) && _postMaxlen >= 0)
                 {
                     // 投稿コメントの長さを制限する
-                    int.TryParse(args[++i], out _postMaxlen);
+                    i++;
                 }
                 else
                 {
@@ -181,8 +199,9 @@ namespace jkcnsl
                 Console.Error.WriteLine("Warning: Base directory '" + Settings.BaseDirectory + "' does not exist.");
             }
 
+            bool singleCommand = commands.Count > 0;
             NamedPipeServerStream pipeServer = null;
-            if (pipeName != null)
+            if (pipeName != null && !singleCommand)
             {
                 try
                 {
@@ -196,7 +215,7 @@ namespace jkcnsl
                         // ファイルは既存であってはならない
                         pipeName = Path.Join(Settings.BaseDirectory, pipeName);
                         using (File.Open(pipeName, FileMode.CreateNew)) { }
-                        cleanup = () => File.Delete(pipeName);
+                        Interlocked.Exchange(ref unixPipePath, pipeName);
                     }
                 }
                 catch (Exception e)
@@ -209,7 +228,6 @@ namespace jkcnsl
             Console.CancelKeyPress += (sender, e) => cleanup();
             Console.InputEncoding = Encoding.UTF8;
             Console.OutputEncoding = Encoding.UTF8;
-            bool singleCommand = commands.Count > 0;
             var quitCts = new CancellationTokenSource();
 
             Task processTask = Task.Run(async () =>
@@ -402,7 +420,16 @@ namespace jkcnsl
                         }
                     }
                 }
-                catch { }
+                catch (OperationCanceledException) when (quitCts.IsCancellationRequested) { }
+                catch (Exception e)
+                {
+                    Trace.WriteLine(e.ToString());
+                    quitCts.Cancel();
+                }
+                finally
+                {
+                    ResponseLines.CompleteAdding();
+                }
             });
 
             // 確実に終了するため標準出力は別スレッド
@@ -437,8 +464,8 @@ namespace jkcnsl
                                 if ((done && pendingLines.Count > 0) || ((tick - waitTick) & int.MaxValue) >= (pendingLines.Count > 0 ? 200 : 1000))
                                 {
                                     // 80文字のヘッダをつける
-                                    string head = "<!-- L=" + pendingLines.Sum(a => Encoding.UTF8.GetByteCount(a)) + ";N=" + pendingLines.Count;
-                                    head += new string(' ', 76 - head.Length) + "-->";
+                                    string head = "<!-- L=" + pendingLines.Sum(a => Encoding.UTF8.GetByteCount(a) - (singleCommand ? 1 : 0)) + ";N=" + pendingLines.Count;
+                                    head += new string(' ', Math.Max(1, 76 - head.Length)) + "-->";
                                     // 単発コマンド時は接頭辞をつけない
                                     Console.WriteLine((singleCommand ? "" : "-") + head);
                                     pendingLines.ForEach(a => Console.WriteLine(singleCommand ? a.Substring(1) : a));
@@ -473,7 +500,12 @@ namespace jkcnsl
                         }
                     }
                 }
-                catch { }
+                catch (OperationCanceledException) when (quitCts.IsCancellationRequested) { }
+                catch (Exception e)
+                {
+                    Trace.WriteLine(e.ToString());
+                    quitCts.Cancel();
+                }
             });
 
             if (singleCommand)
@@ -482,25 +514,31 @@ namespace jkcnsl
                 // ブラウザ認証のような対話的な処理でも、EOFによるキャンセルを防ぐ。
                 commands.CompleteAdding();
                 Task.WaitAll(new Task[] { processTask, writeTask });
+                cleanup();
+                if (quitCts.IsCancellationRequested)
+                {
+                    Environment.Exit(1);
+                }
                 return;
             }
 
             if (pipeName != null)
             {
+                const int MaxPipeLineBytes = 1024 * 1024;
                 bool ReadLine(Stream s, ref bool quit)
                 {
                     var buf = new byte[64];
                     int bufCount = 0;
+                    bool overflow = false;
                     for (int b; (b = s.ReadByte()) >= 0; )
                     {
-                        if (bufCount >= buf.Length)
-                        {
-                            var newBuf = new byte[buf.Length * 2];
-                            buf.CopyTo(newBuf, 0);
-                            buf = newBuf;
-                        }
                         if (b == 0x0A)
                         {
+                            if (overflow)
+                            {
+                                Trace.WriteLine("Pipe line exceeded maximum length and was discarded.");
+                                return true;
+                            }
                             string comm = "";
                             try
                             {
@@ -523,6 +561,21 @@ namespace jkcnsl
                             commands.Add(comm);
                             return true;
                         }
+                        if (overflow)
+                        {
+                            continue;
+                        }
+                        if (bufCount >= MaxPipeLineBytes)
+                        {
+                            overflow = true;
+                            continue;
+                        }
+                        if (bufCount >= buf.Length)
+                        {
+                            var newBuf = new byte[Math.Min(buf.Length * 2, MaxPipeLineBytes)];
+                            buf.CopyTo(newBuf, 0);
+                            buf = newBuf;
+                        }
                         buf[bufCount++] = (byte)b;
                     }
                     return false;
@@ -533,19 +586,36 @@ namespace jkcnsl
                     // 入力を名前付きパイプで待ち受ける
                     using (pipeServer)
                     {
-                        for (bool quit = false; !quit; )
+                        for (bool quit = false; !quit && !quitCts.IsCancellationRequested; )
                         {
-                            // 接続ごとにコマンドを1行だけ読んで切断する
-                            pipeServer.WaitForConnection();
-                            ReadLine(pipeServer, ref quit);
-                            pipeServer.Disconnect();
+                            try
+                            {
+                                // 接続ごとにコマンドを1行だけ読んで切断する
+                                pipeServer.WaitForConnection();
+                                ReadLine(pipeServer, ref quit);
+                            }
+                            catch (IOException e)
+                            {
+                                Trace.WriteLine(e.ToString());
+                            }
+                            finally
+                            {
+                                if (pipeServer.IsConnected)
+                                {
+                                    try
+                                    {
+                                        pipeServer.Disconnect();
+                                    }
+                                    catch (IOException) { }
+                                }
+                            }
                         }
                     }
                 }
                 else
                 {
                     // 書き込まれたコマンドをファイルから定期的に読んでクリアする
-                    for (; ; )
+                    while (!quitCts.IsCancellationRequested)
                     {
                         Thread.Sleep(500);
                         FileStream fs = null;
@@ -554,25 +624,51 @@ namespace jkcnsl
                             // flock(LOCK_EX)相当で排他ロックされる
                             fs = File.Open(pipeName, FileMode.Open);
                         }
-                        catch { }
+                        catch (FileNotFoundException)
+                        {
+                            Trace.WriteLine("Pipe file not found.");
+                            break;
+                        }
+                        catch (IOException) { }
                         if (fs != null)
                         {
                             using (fs)
                             {
                                 bool quit = false;
                                 bool read = false;
+                                long consumedPos = 0;
                                 while (ReadLine(fs, ref quit) && !quit)
                                 {
                                     read = true;
+                                    consumedPos = fs.Position;
                                 }
                                 if (quit)
                                 {
-                                    File.Delete(pipeName);
+                                    cleanup();
                                     break;
                                 }
                                 if (read)
                                 {
-                                    fs.SetLength(0);
+                                    long remaining = fs.Length - consumedPos;
+                                    if (remaining > 0)
+                                    {
+                                        byte[] tail = new byte[remaining];
+                                        fs.Position = consumedPos;
+                                        int n = 0;
+                                        while (n < tail.Length)
+                                        {
+                                            int r = fs.Read(tail, n, tail.Length - n);
+                                            if (r <= 0) break;
+                                            n += r;
+                                        }
+                                        fs.Position = 0;
+                                        fs.Write(tail, 0, n);
+                                        fs.SetLength(n);
+                                    }
+                                    else
+                                    {
+                                        fs.SetLength(0);
+                                    }
                                     fs.Flush();
                                 }
                             }
