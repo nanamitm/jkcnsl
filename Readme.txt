@@ -71,6 +71,10 @@ To discard the saved login cookie from jkcnsl, enter:
                      (for NicoJK).
   --post-as-anon     Posts comments anonymously.
   --post-drop-dup    Rejects a comment identical to the immediately previous post.
+  --post-interval {msec}
+                     Minimum interval in milliseconds between consecutive posts.
+  --post-maxlen {len}
+                     Maximum allowed length of a posted comment.
 
 ## License
 

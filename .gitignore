@@ -1,2 +1,8 @@
 **/bin/
 **/obj/
+dist/
+**/__pycache__/
+*.pyc
+.vs/
+*.user
+/jkcnsl.json

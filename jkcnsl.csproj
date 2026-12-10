@@ -4,24 +4,22 @@
     <OutputType>Exe</OutputType>
     <TargetFramework>net10.0</TargetFramework>
     <Authors>xtne6f</Authors>
+    <DefineConstants>$(DefineConstants);$(AdditionalConstants)</DefineConstants>
   </PropertyGroup>
 
   <PropertyGroup Condition="'$(Configuration)'=='Release'">
     <DebugType>none</DebugType>
     <DebugSymbols>false</DebugSymbols>
     <TrimMode>partial</TrimMode>
-    <DefineConstants>$(DefineConstants);$(AdditionalConstants)</DefineConstants>
-  </PropertyGroup>
-
-  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|AnyCPU'">
-    <DefineConstants>$(DefineConstants);$(AdditionalConstants)</DefineConstants>
   </PropertyGroup>
 
   <ItemGroup>
     <Compile Remove="JkcnslLoginWindow\**" />
     <Compile Remove="tests\**" />
     <EmbeddedResource Remove="JkcnslLoginWindow\**" />
+    <EmbeddedResource Remove="tests\**" />
     <None Remove="JkcnslLoginWindow\**" />
+    <None Remove="tests\**" />
   </ItemGroup>
 
   <ItemGroup>
