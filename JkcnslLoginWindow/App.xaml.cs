@@ -25,7 +25,12 @@ namespace JkcnslLoginWindow
                 if (setHomeUri)
                 {
                     setHomeUri = false;
-                    HomeUri = arg;
+                    if (Uri.TryCreate(arg, UriKind.Absolute, out Uri parsed) &&
+                        (parsed.Scheme == Uri.UriSchemeHttp || parsed.Scheme == Uri.UriSchemeHttps))
+                    {
+                        HomeUri = arg;
+                    }
+                    continue;
                 }
                 if (arg.Equals("--DeleteBrowserDataOnExit", StringComparison.OrdinalIgnoreCase))
                 {
