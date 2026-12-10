@@ -1,5 +1,5 @@
 """Local-only CLI regression tests; standard library, no real accounts."""
-import base64, hashlib, json, os, socket, struct, subprocess, threading, time, tempfile, stat, unittest, shutil
+import base64, hashlib, json, os, re, socket, struct, subprocess, sys, threading, time, tempfile, stat, unittest, shutil
 from pathlib import Path
 from datetime import datetime, timezone, timedelta
 
@@ -15,6 +15,14 @@ def wait(predicate, seconds=4):
         if predicate(): return True
         time.sleep(.03)
     return bool(predicate())
+
+def chat(thread, content, no=1, user_id='LOCAL_USER'):
+    return {'thread':thread,'no':no,'vpos':0,'date':int(time.time()),'date_usec':0,'user_id':user_id,'content':content}
+
+def chat_line(lines, content):
+    """Returns the single <chat> output line carrying content, or None."""
+    found = [line for line in lines if '<chat' in line and '>' + content + '</chat>' in line]
+    return found[0] if len(found) == 1 else None
 
 def write_pipe(name, data):
     deadline = time.monotonic() + 4
@@ -33,6 +41,8 @@ class Mock:
         self.lock=threading.Lock()
         self.sock=socket.socket(); self.sock.bind(('127.0.0.1',0)); self.sock.listen()
         self.port=self.sock.getsockname()[1]; self.messages=[]; self.errors=[]; self.connections=[]; self.post_errors=[]
+        # Comments sent on /comment/{channel} right after the thread response.
+        self.chats={}; self.close_after_chats=False
         threading.Thread(target=self.accept,daemon=True).start()
     def snapshot_messages(self):
         with self.lock: return list(self.messages)
@@ -92,6 +102,10 @@ class Mock:
                     self.frame(c,{'type':'room','data':{'threadId':channel,'yourPostKey':'','vposBaseTime':(now-timedelta(hours=1)).isoformat(),'messageServer':{'uri':f'ws://127.0.0.1:{self.port}/comment/{channel}'}}})
                 else:
                     self.frame(c,{'thread':{'thread':channel,'resultcode':0,'server_time':int(time.time()),'last_res':1}})
+                    for chat in self.chats.get(channel,[]): self.frame(c,{'chat':chat})
+                    if self.close_after_chats:
+                        self.frame(c,struct.pack('!H',1000),8)
+                        self.recv(c); return
                 while True:
                     op,data=self.recv(c)
                     if op==8:
@@ -338,6 +352,84 @@ class CliTests(unittest.TestCase):
         write_pipe(name, b'+[nico]LOCAL_ONLY_PIPE_TEST\n')
         self.assertTrue(wait(lambda: any('chat_result status="0"' in line for line in client.out)))
         self.assertIsNone(client.p.poll())
+
+    def test_mixed_cache_keeps_official_comments_and_drops_forwarded(self):
+        # The cache server's official stream uses the Jikkyo thread ID (jk9_...) in chats while
+        # its room threadId is the chat stream ID (ch...). Those comments must not be treated as
+        # forwarded, or mixing would drop every official comment.
+        server = self.mock()
+        server.chats = {
+            'ch123': [chat('jk9_1', 'LOCAL_OFFICIAL')],
+            'jk1': [chat('jk1', 'LOCAL_REFUGE_OWN', 1), chat('jk9_1', 'LOCAL_FORWARDED_NEW', 2),
+                    chat('jk1', 'LOCAL_FORWARDED_OLD', 3, 'nicolive:42'), chat('jk1', 'LOCAL_REFUGE_BARRIER', 4)],
+        }
+        client = self.client({'cache_server_url': f'ws://127.0.0.1:{server.port}'})
+        self.start(client)
+        client.send(f'R2 ws://127.0.0.1:{server.port}/watch/jk1 ch123')
+        self.assertTrue(wait(lambda: chat_line(client.out, 'LOCAL_OFFICIAL') and chat_line(client.out, 'LOCAL_REFUGE_BARRIER')))
+        self.assertIsNotNone(chat_line(client.out, 'LOCAL_REFUGE_OWN'))
+        self.assertFalse(any('LOCAL_FORWARDED' in line for line in client.out))
+
+    def test_forwarded_comments_carry_no_refuge_attribute(self):
+        server = self.mock()
+        server.chats = {'jk1': [chat('jk1', 'LOCAL_REFUGE_OWN', 1), chat('jk9_1', 'LOCAL_FORWARDED_NEW', 2),
+                                chat('jk1', 'LOCAL_FORWARDED_OLD', 3, 'nicolive:42')]}
+        client = self.client({})
+        self.start(client)
+        # R1 keeps forwarded comments so their attributes can be checked.
+        client.send(f'R1 ws://127.0.0.1:{server.port}/watch/jk1')
+        self.assertTrue(wait(lambda: chat_line(client.out, 'LOCAL_FORWARDED_OLD')))
+        self.assertIn(' x_refuge="1"', chat_line(client.out, 'LOCAL_REFUGE_OWN'))
+        self.assertNotIn('x_refuge', chat_line(client.out, 'LOCAL_FORWARDED_NEW'))
+        old = chat_line(client.out, 'LOCAL_FORWARDED_OLD')
+        self.assertNotIn('x_refuge', old)
+        self.assertIn(' user_id="42"', old)
+
+    def test_single_command_exit_codes(self):
+        client = self.client({})
+        for command, code in (('S', 0), ('X', 2), ('R1 not-a-websocket-url', 1)):
+            with self.subTest(command=command):
+                result = subprocess.run(EXE + ['-d', str(client.folder), '-c', command],
+                    capture_output=True, timeout=15)
+                self.assertEqual(result.returncode, code, result.stderr)
+
+    def test_exits_when_the_parent_process_exits(self):
+        parent = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])
+        self.addCleanup(lambda: parent.poll() is None and parent.kill())
+        client = self.client({})
+        self.start(client, '-p', str(parent.pid))
+        client.send('S')
+        self.assertTrue(wait(lambda: '.\n' in client.out, 8))
+        self.assertIsNone(client.p.poll())
+        parent.kill(); parent.wait(timeout=5)
+        self.assertTrue(wait(lambda: client.p.poll() is not None, 8))
+        self.assertEqual(client.p.returncode, 1)
+
+    def test_single_intermittent_header_counts_printed_bytes(self):
+        server = self.mock()
+        server.chats = {'ch123': [chat('jk9_1', f'LOCAL_実況{no}', no) for no in range(1, 4)]}
+        server.close_after_chats = True
+        client = self.client({'cache_server_url': f'ws://127.0.0.1:{server.port}'})
+        result = subprocess.run(EXE + ['-d', str(client.folder), '-i', '-c', 'Lch123'],
+            capture_output=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        lines = result.stdout.decode('utf-8').replace('\r\n', '\n').split('\n')
+        headers = 0; printed = []
+        i = 0
+        while i < len(lines):
+            m = re.match(r'<!-- L=(\d+);N=(\d+) +-->$', lines[i])
+            if m:
+                body = lines[i + 1:i + 1 + int(m.group(2))]
+                self.assertEqual(len(body), int(m.group(2)))
+                self.assertEqual(sum(len(line.encode('utf-8')) for line in body), int(m.group(1)))
+                self.assertFalse(any(line.startswith('-') for line in body))
+                headers += 1; printed += body
+                i += 1 + len(body)
+            else:
+                i += 1
+        self.assertGreater(headers, 0)
+        for no in range(1, 4):
+            self.assertIsNotNone(chat_line(printed, f'LOCAL_実況{no}'))
 
 if __name__ == '__main__':
     unittest.main()

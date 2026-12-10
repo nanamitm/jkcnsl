@@ -58,6 +58,7 @@ jobs:
   build-linux:
     # Readmeの手順どおりLinux向けにビルドし、起動できることを確かめる
     # (Linuxはファイル名の大文字小文字を区別するので、csprojのパス指定の誤りもここで分かる)
+    # 結合テストも流す(Windows固有のテストはスキップされる)
     runs-on: ubuntu-24.04
     timeout-minutes: 15
 
@@ -78,3 +79,12 @@ jobs:
         run: |
           settings_dir="$(mktemp -d)"
           ./bin/Release/net10.0/linux-x64/publish/jkcnsl -d "$settings_dir" -c S
+
+      - name: CLI integration tests
+        # ランナーに入っているPython 3を使う(サードパーティのパッケージは不要)
+        run: python3 tests/Integration/test_cli.py -v
+
+      - name: CLI integration tests (trimmed release build)
+        env:
+          JKCNSL_TEST_EXE: ${{ github.workspace }}/bin/Release/net10.0/linux-x64/publish/jkcnsl
+        run: python3 tests/Integration/test_cli.py -v
