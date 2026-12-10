@@ -762,11 +762,13 @@ namespace jkcnsl
 
             using (var watchSession = new ClientWebSocket())
             using (var msEntry = new MemoryStream())
-            using (var msSegment = new MemoryStream())
-            using (var msPrefetch = new MemoryStream())
+            using (var msSegmentOwner = new MemoryStream())
+            using (var msPrefetchOwner = new MemoryStream())
             using (var closeCts = new CancellationTokenSource())
             using (var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct, closeCts.Token))
             {
+                MemoryStream msSegment = msSegmentOwner;
+                MemoryStream msPrefetch = msPrefetchOwner;
                 Task pollingTask = null;
                 Task<WebSocketReceiveResult> watchRecvTask = null;
                 Task entryTask = null;
@@ -1033,15 +1035,17 @@ namespace jkcnsl
                                         // セグメント切断
                                         segmentStream.Close();
                                         Trace.WriteLine("Segment stream closed");
-                                        // プリフェッチタスクを引き継ぐ
+                                        // プリフェッチタスクを引き継ぐ(進行中の読み込みバッファ競合を防ぐためバッファも入れ替える)
                                         segmentTask = prefetchTask;
                                         segmentStream = prefetchStream;
                                         prefetchTask = null;
                                         prefetchStream = null;
+                                        (msSegment, msPrefetch) = (msPrefetch, msSegment);
+                                        (readSegmentBuf, readPrefetchBuf) = (readPrefetchBuf, readSegmentBuf);
                                         if (segmentTask == null && segmentStream != null)
                                         {
                                             // プリフェッチ済み
-                                            chunkedMessage = ProtoBuf.Serializer.Deserialize<ChunkedMessage>(msPrefetch);
+                                            chunkedMessage = ProtoBuf.Serializer.Deserialize<ChunkedMessage>(msSegment);
                                             segmentTask = ReadProtoBufChunkAsync(segmentStream, msSegment, readSegmentBuf, linkedCts.Token);
                                         }
                                     }
@@ -1247,7 +1251,7 @@ namespace jkcnsl
                                     "\" date=\"" + (long)at.TotalSeconds +
                                     "\" date_usec=\"" + (at.Milliseconds * 1000 + at.Microseconds) + "\"" +
                                     (mail.Length > 0 ? " mail=\"" + HtmlEncodeAmpLtGt(mail.Substring(1).ToLowerInvariant(), true) + "\"" : "") +
-                                    (chat.hashed_user_id == hashedUserId ? " yourpost=\"1\"" : "") +
+                                    (!string.IsNullOrEmpty(hashedUserId) && chat.hashed_user_id == hashedUserId ? " yourpost=\"1\"" : "") +
                                     " user_id=\"" + HtmlEncodeAmpLtGt(chat.raw_user_id == 0 ? chat.hashed_user_id : chat.raw_user_id.ToString(), true) + "\"" +
                                     (chat.account_status == dwango.nicolive.chat.data.Chat.AccountStatus.Premium ? " premium=\"1\"" : "") +
                                     (chat.raw_user_id == 0 ? " anonymity=\"1\"" : "") +
@@ -1273,18 +1277,30 @@ namespace jkcnsl
                     }
                     catch { }
 
-                    // HTTPストリームはusingしていないのでここで閉じる
+                    // HTTPストリームはusingしていないのでここで閉じる(未回収のTask<Stream>も含めて解放)
                     if (prefetchStream != null)
                     {
                         prefetchStream.Close();
+                    }
+                    else if (prefetchTask is Task<Stream> pt && pt.IsCompletedSuccessfully)
+                    {
+                        pt.Result?.Close();
                     }
                     if (segmentStream != null)
                     {
                         segmentStream.Close();
                     }
+                    else if (segmentTask is Task<Stream> st && st.IsCompletedSuccessfully)
+                    {
+                        st.Result?.Close();
+                    }
                     if (entryStream != null)
                     {
                         entryStream.Close();
+                    }
+                    else if (entryTask is Task<Stream> et && et.IsCompletedSuccessfully)
+                    {
+                        et.Result?.Close();
                     }
                 }
             }
@@ -1783,13 +1799,14 @@ namespace jkcnsl
             ms.SetLength(0);
             buf[0] = 255;
             // 可変長整数の終わりまで読む
-            for (int i = 0; i < 5 && buf[0] >= 128 && await s.ReadAsync(buf, 0, 1, ct) > 0; i++)
+            int i;
+            for (i = 0; i < 5 && buf[0] >= 128 && await s.ReadAsync(buf, 0, 1, ct) > 0; i++)
             {
                 ms.WriteByte(buf[0]);
             }
-            if (buf[0] >= 128)
+            if (buf[0] >= 128 || (i == 5 && buf[0] >= 0x08))
             {
-                // 終端または値が大きすぎる
+                // 終端または値が大きすぎる(32bit符号付き整数超過を含む)
                 return null;
             }
             ms.Position = 0;
