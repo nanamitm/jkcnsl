@@ -269,7 +269,82 @@ await Run("TLS still rejects an untrusted server certificate", async () =>
     await server;
 });
 
-Console.WriteLine("All 13 tests passed.");
+// A connected client/server WebSocket pair over loopback TCP (no HTTP handshake needed).
+static async Task<(WebSocket client, WebSocket server, IDisposable owner)> CreateWebSocketPairAsync()
+{
+    var listener = new TcpListener(IPAddress.Loopback, 0);
+    listener.Start();
+    var clientTcp = new TcpClient();
+    Task<TcpClient> accept = listener.AcceptTcpClientAsync();
+    await clientTcp.ConnectAsync(IPAddress.Loopback, ((IPEndPoint)listener.LocalEndpoint).Port);
+    TcpClient serverTcp = await accept;
+    listener.Stop();
+    var client = WebSocket.CreateFromStream(clientTcp.GetStream(), isServer: false, subProtocol: null, Timeout.InfiniteTimeSpan);
+    var server = WebSocket.CreateFromStream(serverTcp.GetStream(), isServer: true, subProtocol: null, Timeout.InfiniteTimeSpan);
+    return (client, server, new CompositeDisposable(client, server, clientTcp, serverTcp));
+}
+
+await Run("Graceful close waits for the server's close frame", async () =>
+{
+    var (client, server, owner) = await CreateWebSocketPairAsync();
+    using (owner)
+    {
+        Task serverTask = Task.Run(async () =>
+        {
+            var result = await server.ReceiveAsync(new ArraySegment<byte>(new byte[16]), CancellationToken.None);
+            Check(result.MessageType == WebSocketMessageType.Close);
+            await Task.Delay(300);
+            await server.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "", CancellationToken.None);
+        });
+        var watch = Stopwatch.StartNew();
+        var pending = await StreamHelpers.CloseGracefullyAsync(client, null, TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(3), CancellationToken.None);
+        Check(pending == null, "No receive should be left pending");
+        Check(client.State == WebSocketState.Closed, "Expected Closed but was " + client.State);
+        Check(watch.ElapsedMilliseconds >= 250, "Returned before the server answered: " + watch.ElapsedMilliseconds + "ms");
+        await serverTask;
+    }
+});
+
+await Run("Graceful close gives up when the server never answers", async () =>
+{
+    var (client, server, owner) = await CreateWebSocketPairAsync();
+    using (owner)
+    {
+        Task serverTask = server.ReceiveAsync(new ArraySegment<byte>(new byte[16]), CancellationToken.None);
+        var watch = Stopwatch.StartNew();
+        var pending = await StreamHelpers.CloseGracefullyAsync(client, null, TimeSpan.FromSeconds(2), TimeSpan.FromMilliseconds(300), CancellationToken.None);
+        Check(watch.ElapsedMilliseconds < 2000, "Waited too long: " + watch.ElapsedMilliseconds + "ms");
+        Check(client.State == WebSocketState.CloseSent, "Expected CloseSent but was " + client.State);
+        Check(pending != null && !pending.IsCompleted, "The unfinished receive should be handed back to the caller");
+        client.Abort();
+        try { await pending; } catch { }
+        await serverTask;
+    }
+});
+
+await Run("Graceful close drains a receive that was already pending", async () =>
+{
+    var (client, server, owner) = await CreateWebSocketPairAsync();
+    using (owner)
+    {
+        var buffer = new byte[16];
+        Task<WebSocketReceiveResult> pendingReceive = client.ReceiveAsync(new ArraySegment<byte>(buffer), CancellationToken.None);
+        Task serverTask = Task.Run(async () =>
+        {
+            // Data still in flight when the client starts closing, then the close response.
+            await server.SendAsync(new ArraySegment<byte>(Encoding.ASCII.GetBytes("late")), WebSocketMessageType.Text, true, CancellationToken.None);
+            var result = await server.ReceiveAsync(new ArraySegment<byte>(new byte[16]), CancellationToken.None);
+            Check(result.MessageType == WebSocketMessageType.Close);
+            await server.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "", CancellationToken.None);
+        });
+        var pending = await StreamHelpers.CloseGracefullyAsync(client, pendingReceive, TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(3), CancellationToken.None);
+        Check(pending == null, "No receive should be left pending");
+        Check(client.State == WebSocketState.Closed, "Expected Closed but was " + client.State);
+        await serverTask;
+    }
+});
+
+Console.WriteLine("All 16 tests passed.");
 
 static void Check(bool value, string message = "Assertion failed")
 {
@@ -280,6 +355,11 @@ static async Task Run(string name, Func<Task> test)
 {
     await test().WaitAsync(TimeSpan.FromSeconds(8));
     Console.WriteLine("PASS " + name);
+}
+
+class CompositeDisposable(params IDisposable[] items) : IDisposable
+{
+    public void Dispose() { foreach (var item in items) item.Dispose(); }
 }
 
 class TrackingStream : MemoryStream

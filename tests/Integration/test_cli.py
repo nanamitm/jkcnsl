@@ -1,5 +1,5 @@
 """Local-only CLI regression tests; standard library, no real accounts."""
-import base64, hashlib, json, os, re, socket, struct, subprocess, sys, threading, time, tempfile, stat, unittest, shutil
+import base64, hashlib, json, os, re, select, socket, struct, subprocess, sys, threading, time, tempfile, stat, unittest, shutil
 from pathlib import Path
 from datetime import datetime, timezone, timedelta
 
@@ -43,6 +43,8 @@ class Mock:
         self.port=self.sock.getsockname()[1]; self.messages=[]; self.errors=[]; self.connections=[]; self.post_errors=[]
         # Comments sent on /comment/{channel} right after the thread response.
         self.chats={}; self.close_after_chats=False
+        # Delay before answering a client's close frame, and what the client did meanwhile.
+        self.close_reply_delay=0; self.close_replies=0; self.closed_before_reply=0
         threading.Thread(target=self.accept,daemon=True).start()
     def snapshot_messages(self):
         with self.lock: return list(self.messages)
@@ -65,6 +67,11 @@ class Mock:
         data=json.dumps(value).encode() if opcode==1 else value
         header=bytes([0x80|opcode,len(data)]) if len(data)<126 else bytes([0x80|opcode,126])+struct.pack('!H',len(data))
         conn.sendall(header+data)
+    @staticmethod
+    def peer_closed(c):
+        if not select.select([c],[],[],0)[0]: return False
+        try: return c.recv(1,socket.MSG_PEEK)==b''
+        except OSError: return True
     def exact(self,c,n):
         data=b''
         while len(data)<n:
@@ -109,7 +116,15 @@ class Mock:
                 while True:
                     op,data=self.recv(c)
                     if op==8:
-                        self.frame(c,data,8); return
+                        if self.close_reply_delay:
+                            time.sleep(self.close_reply_delay)
+                            # A client that waits for the close response keeps the connection open.
+                            if self.peer_closed(c):
+                                with self.lock: self.closed_before_reply+=1
+                                return
+                        self.frame(c,data,8)
+                        with self.lock: self.close_replies+=1
+                        return
                     if op!=1 or not data: continue
                     value=json.loads(data)
                     with self.lock:
@@ -430,6 +445,59 @@ class CliTests(unittest.TestCase):
         self.assertGreater(headers, 0)
         for no in range(1, 4):
             self.assertIsNotNone(chat_line(printed, f'LOCAL_実況{no}'))
+
+    def test_closing_a_stream_waits_for_the_server_close_response(self):
+        server = self.mock()
+        server.close_reply_delay = 0.5
+        client = self.client({})
+        self.start(client)
+        client.send(f'R1 ws://127.0.0.1:{server.port}/watch/jk1')
+        self.assertTrue(wait(lambda: any('<thread ' in line for line in client.out)))
+        client.send('c')
+        self.assertTrue(wait(lambda: '.\n' in client.out, 8))
+        # Both the comment and the watch session completed the close handshake.
+        self.assertEqual(server.closed_before_reply, 0)
+        self.assertEqual(server.close_replies, 2)
+
+    def test_empty_useragent_value_resets_to_the_default(self):
+        client = self.client({'useragent': 'CustomAgent'})
+        result = subprocess.run(EXE + ['-d', str(client.folder), '-c', 'Suseragent '], capture_output=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIsNone(json.loads((client.folder / 'jkcnsl.json').read_text()).get('useragent'))
+
+    def test_save_removes_only_stale_temporary_files(self):
+        client = self.client({})
+        stale = client.folder / ('jkcnsl.json.' + '0' * 32 + '.tmp')
+        fresh = client.folder / ('jkcnsl.json.' + '1' * 32 + '.tmp')
+        unrelated = client.folder / 'jkcnsl.json.backup.tmp'
+        for path in (stale, fresh, unrelated):
+            path.write_text('{}')
+        old = time.time() - 3600
+        os.utime(stale, (old, old)); os.utime(unrelated, (old, old))
+        result = subprocess.run(EXE + ['-d', str(client.folder), '-c', 'Suseragent ChangedAgent'], capture_output=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(stale.exists())
+        self.assertTrue(fresh.exists())
+        self.assertTrue(unrelated.exists())
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows denies replacing a file another process has open')
+    def test_save_retries_while_another_process_holds_the_file(self):
+        client = self.client({'useragent': 'OriginalAgent'})
+        config = client.folder / 'jkcnsl.json'
+        self.start(client)
+        # Make sure startup is over, so the save below begins as soon as the command is sent.
+        client.send('S')
+        self.assertTrue(wait(lambda: '.\n' in client.out, 8))
+        holder = open(config, 'rb')
+        try:
+            client.send('Suseragent ChangedAgent')
+            # Well inside the save's retry window (about 2 seconds).
+            time.sleep(0.3)
+        finally:
+            holder.close()
+        self.assertTrue(wait(lambda: client.out.count('.\n') == 2 or '!\n' in client.out, 8))
+        self.assertNotIn('!\n', client.out)
+        self.assertEqual(json.loads(config.read_text())['useragent'], 'ChangedAgent')
 
 if __name__ == '__main__':
     unittest.main()

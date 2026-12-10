@@ -28,6 +28,8 @@ namespace jkcnsl
         const int MaxAcceptableProtoBufChunkSize = 1048576;
         const int HttpGetTimeoutSec = 8;
         const int WebSocketTimeoutSec = 15;
+        // 終了ハンドシェイクでサーバの終了フレームを待つ時間
+        const int WebSocketCloseWaitSec = 2;
         const int MixedStreamReconnectionSec = 20;
 
         static readonly HttpMessageInvoker WebSocketInvoker = HappyEyeballsConnector.CreateInvoker();
@@ -437,9 +439,10 @@ namespace jkcnsl
                                         {
                                             Settings.Instance.nicovideo_cookie = arg[1];
                                         }
-                                        else if (arg[0] == "useragent" && !string.IsNullOrEmpty(arg[1]) && !ContainsControlChars(arg[1]))
+                                        else if (arg[0] == "useragent" && !ContainsControlChars(arg[1]))
                                         {
-                                            Settings.Instance.useragent = arg[1];
+                                            // 値が空(末尾に空白がある)ときは引数なしと同じく既定値に戻す
+                                            Settings.Instance.useragent = arg[1].Length > 0 ? arg[1] : null;
                                         }
                                         else if (arg[0] == "cache_server_url")
                                         {
@@ -1070,10 +1073,9 @@ namespace jkcnsl
                         {
                             if (!closed)
                             {
-                                if (watchSession.State == WebSocketState.Open || watchSession.State == WebSocketState.CloseReceived)
-                                {
-                                    await DoWebSocketAction(async ct => await watchSession.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "", ct), ct);
-                                }
+                                watchRecvTask = await StreamHelpers.CloseGracefullyAsync(watchSession, watchRecvTask,
+                                    TimeSpan.FromSeconds(ClampTimeoutSec(Settings.Instance.web_socket_timeout_sec, WebSocketTimeoutSec)),
+                                    TimeSpan.FromSeconds(WebSocketCloseWaitSec), linkedCts.Token);
                                 closed = true;
                             }
                         };
@@ -1611,14 +1613,15 @@ namespace jkcnsl
                         {
                             if (!closed)
                             {
-                                if (commentConnected && (commentSession.State == WebSocketState.Open || commentSession.State == WebSocketState.CloseReceived))
+                                if (commentConnected)
                                 {
-                                    await DoWebSocketAction(async ct => await commentSession.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "", ct), ct);
+                                    commentRecvTask = await StreamHelpers.CloseGracefullyAsync(commentSession, commentRecvTask,
+                                        TimeSpan.FromSeconds(ClampTimeoutSec(Settings.Instance.web_socket_timeout_sec, WebSocketTimeoutSec)),
+                                        TimeSpan.FromSeconds(WebSocketCloseWaitSec), linkedCts.Token);
                                 }
-                                if (watchSession.State == WebSocketState.Open || watchSession.State == WebSocketState.CloseReceived)
-                                {
-                                    await DoWebSocketAction(async ct => await watchSession.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "", ct), ct);
-                                }
+                                watchRecvTask = await StreamHelpers.CloseGracefullyAsync(watchSession, watchRecvTask,
+                                    TimeSpan.FromSeconds(ClampTimeoutSec(Settings.Instance.web_socket_timeout_sec, WebSocketTimeoutSec)),
+                                    TimeSpan.FromSeconds(WebSocketCloseWaitSec), linkedCts.Token);
                                 closed = true;
                             }
                         };

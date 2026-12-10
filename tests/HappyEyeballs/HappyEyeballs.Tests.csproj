@@ -6,5 +6,6 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="../../HappyEyeballsConnector.cs" Link="HappyEyeballsConnector.cs" />
+    <Compile Include="../../StreamHelpers.cs" Link="StreamHelpers.cs" />
   </ItemGroup>
 </Project>

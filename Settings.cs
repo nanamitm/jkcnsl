@@ -1,6 +1,7 @@
 ﻿using System;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
 using System.Runtime.Serialization;
 using System.Security.Cryptography;
 using System.Text;
@@ -123,6 +124,7 @@ namespace jkcnsl
 
             string baseDir = BaseDirectory ?? AppContext.BaseDirectory;
             string targetPath = Path.Join(baseDir, "jkcnsl.json");
+            DeleteStaleTempFiles(baseDir);
             Exception lastError = null;
             for (int retry = 1; retry < 20; retry++)
             {
@@ -141,11 +143,8 @@ namespace jkcnsl
                 {
                     throw;
                 }
-                catch (UnauthorizedAccessException)
-                {
-                    throw;
-                }
-                catch (IOException e)
+                // 置き換え先を他のプロセスが開いているとUnauthorizedAccessExceptionになることがあるのでリトライする
+                catch (Exception e) when (e is IOException || e is UnauthorizedAccessException)
                 {
                     lastError = e;
                     Trace.WriteLine(e.ToString());
@@ -159,6 +158,30 @@ namespace jkcnsl
                 Thread.Sleep(10 * retry);
             }
             throw new IOException("Could not save jkcnsl.json after retrying.", lastError);
+        }
+
+        /// <summary>保存中に強制終了されるなどして残った一時ファイルを消す</summary>
+        static void DeleteStaleTempFiles(string baseDir)
+        {
+            try
+            {
+                DateTime threshold = DateTime.UtcNow - TimeSpan.FromMinutes(10);
+                foreach (string path in Directory.EnumerateFiles(baseDir, "jkcnsl.json.*.tmp"))
+                {
+                    // Save()が作る名前(jkcnsl.json.{32桁の16進数}.tmp)で、保存中のものではないと言えるほど古いものだけ
+                    string name = Path.GetFileName(path);
+                    if (name.Length == 12 + 32 + 4 && name.Substring(12, 32).All(Uri.IsHexDigit) &&
+                        File.GetLastWriteTimeUtc(path) < threshold)
+                    {
+                        try
+                        {
+                            File.Delete(path);
+                        }
+                        catch { }
+                    }
+                }
+            }
+            catch { }
         }
 
         static string ProtectString(string s)
