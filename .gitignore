@@ -6,3 +6,4 @@ dist/
 .vs/
 *.user
 /jkcnsl.json
+/setting/jkcnsl.json
