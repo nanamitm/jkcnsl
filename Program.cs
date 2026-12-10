@@ -75,17 +75,78 @@ namespace jkcnsl
         static bool _postDropDuplicate = false;
         static int _postIntervalMsec = 0;
         static int _postMaxlen = 0;
+        static readonly object _lastPostLock = new object();
         static string _lastPostComment = "";
-        static int _lastPostTick = 0;
+        static long? _lastPostTick = null;
+
+        static int TryAcquirePostRateLimit(string text)
+        {
+            lock (_lastPostLock)
+            {
+                long now = Environment.TickCount64;
+                if (_lastPostTick.HasValue && (now - _lastPostTick.Value) < _postIntervalMsec)
+                {
+                    // コメントはブロックされている(投稿間隔が短すぎる)
+                    return 5;
+                }
+                if (_postMaxlen > 0 && text.Length > _postMaxlen)
+                {
+                    // コメント内容が長すぎる
+                    return 8;
+                }
+                if (_postDropDuplicate && text == _lastPostComment)
+                {
+                    // コメントはブロックされている(投稿コメントが前回と同じ)
+                    return 5;
+                }
+                _lastPostComment = text;
+                _lastPostTick = now;
+                return 0;
+            }
+        }
 
         class StreamMixingInfo
         {
+            readonly object _lock = new object();
             public bool dropForwardedChat;
             public bool ignoreUnspecifiedDestinationPost;
-            public TimeSpan nicovideoServerUnixTime = TimeSpan.Zero;
-            public int nicovideoServerUnixTimeTick;
-            public TimeSpan refugeServerUnixTime = TimeSpan.Zero;
-            public int refugeServerUnixTimeTick;
+            TimeSpan _nicovideoServerUnixTime = TimeSpan.Zero;
+            long _nicovideoServerUnixTimeTick;
+            TimeSpan _refugeServerUnixTime = TimeSpan.Zero;
+            long _refugeServerUnixTimeTick;
+
+            public void SetNicovideoServerTime(TimeSpan time, long tick)
+            {
+                lock (_lock)
+                {
+                    _nicovideoServerUnixTime = time;
+                    _nicovideoServerUnixTimeTick = tick;
+                }
+            }
+
+            public void SetRefugeServerTime(TimeSpan time, long tick)
+            {
+                lock (_lock)
+                {
+                    _refugeServerUnixTime = time;
+                    _refugeServerUnixTimeTick = tick;
+                }
+            }
+
+            public bool TryGetMixedTimestamp(bool isNicovideoSide, out TimeSpan at)
+            {
+                lock (_lock)
+                {
+                    if (_nicovideoServerUnixTime > TimeSpan.Zero && (!isNicovideoSide || _refugeServerUnixTime > TimeSpan.Zero))
+                    {
+                        long elapsed = Environment.TickCount64 - _nicovideoServerUnixTimeTick;
+                        at = _nicovideoServerUnixTime + TimeSpan.FromMilliseconds(elapsed > 0 ? elapsed : 0);
+                        return true;
+                    }
+                }
+                at = TimeSpan.Zero;
+                return false;
+            }
         }
 
         static void Main(string[] args)
@@ -630,22 +691,36 @@ namespace jkcnsl
         /// <summary>実況ストリーム(混合)</summary>
         static async Task GetNicovideoRefugeMixedStreamAsync(string webSocketUrl, string lvId, string nicovideoCookie, BlockingCollection<string> commands, CancellationToken ct)
         {
+            var stateLock = new object();
             bool closing = false;
-            var nicovideoCommands = new BlockingCollection<string>();
-            var refugeCommands = new BlockingCollection<string>();
+            using var nicovideoCommands = new BlockingCollection<string>();
+            using var refugeCommands = new BlockingCollection<string>();
+            using var pollingCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             var pollingAsync = async () =>
             {
-                while (!closing)
+                try
                 {
-                    // 入力を複写して転送
-                    string comm;
-                    while (commands.TryTake(out comm))
+                    while (!pollingCts.Token.IsCancellationRequested)
                     {
-                        closing = closing || comm.FirstOrDefault() == 'c';
-                        nicovideoCommands.Add(comm);
-                        refugeCommands.Add(comm);
+                        // 入力を複写して転送
+                        string comm;
+                        while (commands.TryTake(out comm))
+                        {
+                            if (comm.FirstOrDefault() == 'c')
+                            {
+                                lock (stateLock)
+                                {
+                                    closing = true;
+                                }
+                            }
+                            nicovideoCommands.Add(comm);
+                            refugeCommands.Add(comm);
+                        }
+                        await Task.Delay(100, pollingCts.Token);
                     }
-                    await Task.Delay(100, ct);
+                }
+                catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+                {
                 }
             };
 
@@ -661,10 +736,17 @@ namespace jkcnsl
             var nicovideoAsync = async () =>
             {
                 // 入力の指示により閉じられるか両方未接続になるまで
-                do
+                while (true)
                 {
-                    nicovideoConnected = true;
-                    nicovideoInitialized = true;
+                    lock (stateLock)
+                    {
+                        if (closing)
+                        {
+                            break;
+                        }
+                        nicovideoConnected = true;
+                        nicovideoInitialized = true;
+                    }
                     string cacheUrl = Settings.Instance.cache_server_url;
                     bool failed;
                     if (!string.IsNullOrEmpty(cacheUrl))
@@ -676,44 +758,92 @@ namespace jkcnsl
                     {
                         failed = await GetNicovideoStreamAsync(lvId, nicovideoCookie, nicovideoCommands, mixingInfo, ct) != ".";
                     }
-                    nicovideoConnected = false;
+                    lock (stateLock)
+                    {
+                        nicovideoConnected = false;
+                    }
                     // 適当なタグをでっちあげて切断を通知
                     ResponseLines.Add("-<x_disconnect status=\"" + (failed ? 1 : 0) + "\" />");
-                    for (int wait = MixedStreamReconnectionSec * 5; !closing && (!refugeInitialized || refugeConnected) && wait > 0; wait--)
+                    for (int wait = MixedStreamReconnectionSec * 5; wait > 0; wait--)
                     {
+                        lock (stateLock)
+                        {
+                            if (closing || (refugeInitialized && !refugeConnected))
+                            {
+                                break;
+                            }
+                        }
                         await Task.Delay(200, ct);
                         // 入力を捨てる
                         string comm;
                         while (nicovideoCommands.TryTake(out comm)) { }
                     }
+                    lock (stateLock)
+                    {
+                        if (closing || (refugeInitialized && !refugeConnected))
+                        {
+                            closing = true;
+                            break;
+                        }
+                    }
                 }
-                while (!closing && (!refugeInitialized || refugeConnected));
-                closing = true;
             };
             var refugeAsync = async () =>
             {
                 // 入力の指示により閉じられるか両方未接続になるまで
-                do
+                while (true)
                 {
-                    refugeConnected = true;
-                    refugeInitialized = true;
+                    lock (stateLock)
+                    {
+                        if (closing)
+                        {
+                            break;
+                        }
+                        refugeConnected = true;
+                        refugeInitialized = true;
+                    }
                     bool failed = await GetRefugeStreamAsync(webSocketUrl, refugeCommands, mixingInfo, ct) != ".";
-                    refugeConnected = false;
+                    lock (stateLock)
+                    {
+                        refugeConnected = false;
+                    }
                     // 適当なタグをでっちあげて切断を通知
                     ResponseLines.Add("-<x_disconnect status=\"" + (failed ? 1 : 0) + "\" refuge=\"1\" />");
-                    for (int wait = MixedStreamReconnectionSec * 5; !closing && (!nicovideoInitialized || nicovideoConnected) && wait > 0; wait--)
+                    for (int wait = MixedStreamReconnectionSec * 5; wait > 0; wait--)
                     {
+                        lock (stateLock)
+                        {
+                            if (closing || (nicovideoInitialized && !nicovideoConnected))
+                            {
+                                break;
+                            }
+                        }
                         await Task.Delay(200, ct);
                         // 入力を捨てる
                         string comm;
                         while (refugeCommands.TryTake(out comm)) { }
                     }
+                    lock (stateLock)
+                    {
+                        if (closing || (nicovideoInitialized && !nicovideoConnected))
+                        {
+                            closing = true;
+                            break;
+                        }
+                    }
                 }
-                while (!closing && (!nicovideoInitialized || nicovideoConnected));
-                closing = true;
             };
 
-            await Task.WhenAll(new Task[] { pollingAsync(), nicovideoAsync(), refugeAsync() });
+            Task pollingTask = pollingAsync();
+            try
+            {
+                await Task.WhenAll(new Task[] { nicovideoAsync(), refugeAsync() });
+            }
+            finally
+            {
+                pollingCts.Cancel();
+                await pollingTask;
+            }
             ResponseLines.Add(".");
         }
 
@@ -810,7 +940,7 @@ namespace jkcnsl
                     var watchBuf = new byte[MaxAcceptableWebSocketPayloadSize];
                     int watchCount = 0;
                     var serverUnixTime = TimeSpan.Zero;
-                    int serverUnixTimeTick = 0;
+                    long serverUnixTimeTick = 0;
                     bool wroteFirstChat = false;
                     bool wroteLiveChat = false;
 
@@ -897,45 +1027,37 @@ namespace jkcnsl
                                             // 投稿拒否
                                             ResponseLines.Add("-<chat_result status=\"1\" />");
                                         }
-                                        else if ((((Environment.TickCount & int.MaxValue) - _lastPostTick) & int.MaxValue) < _postIntervalMsec)
-                                        {
-                                            // コメントはブロックされている(投稿間隔が短すぎる)
-                                            ResponseLines.Add("-<chat_result status=\"5\" />");
-                                        }
-                                        else if (_postMaxlen > 0 && text_.Length > _postMaxlen)
-                                        {
-                                            // コメント内容が長すぎる
-                                            ResponseLines.Add("-<chat_result status=\"8\" />");
-                                        }
-                                        else if (_postDropDuplicate && text_ == _lastPostComment)
-                                        {
-                                            // コメントはブロックされている(投稿コメントが前回と同じ)
-                                            ResponseLines.Add("-<chat_result status=\"5\" />");
-                                        }
                                         else
                                         {
-                                            // vposは10msec単位。内部時計のずれに影響されないようにサーバ時刻を基準に補正
-                                            int vpos = (int)(serverUnixTime - vposBaseUnixTime).TotalSeconds * 100 + (((Environment.TickCount & int.MaxValue) - serverUnixTimeTick) & int.MaxValue) / 10;
-                                            var ms = new MemoryStream();
-                                            jsWatchSessionPost.WriteValue(ms, new WatchSessionPost()
+                                            int limitStatus = TryAcquirePostRateLimit(text_);
+                                            if (limitStatus != 0)
                                             {
-                                                data = new WatchSessionPostData()
+                                                ResponseLines.Add("-<chat_result status=\"" + limitStatus + "\" />");
+                                            }
+                                            else
+                                            {
+                                                // vposは10msec単位。内部時計のずれに影響されないようにサーバ時刻を基準に補正
+                                                long elapsedMs = Environment.TickCount64 - serverUnixTimeTick;
+                                                int vpos = (int)((serverUnixTime - vposBaseUnixTime).TotalMilliseconds / 10.0) + (int)((elapsedMs > 0 ? elapsedMs : 0) / 10);
+                                                var ms = new MemoryStream();
+                                                jsWatchSessionPost.WriteValue(ms, new WatchSessionPost()
                                                 {
-                                                    color = color_,
-                                                    font = font_,
-                                                    isAnonymous = isAnonymous_ || _postAsAnonymous,
-                                                    position = position_,
-                                                    size = size_,
-                                                    text = text_,
-                                                    vpos = vpos
-                                                },
-                                                type = "postComment"
-                                            });
-                                            byte[] post = ms.ToArray();
-                                            Trace.WriteLine(Encoding.UTF8.GetString(post));
-                                            _lastPostComment = text_;
-                                            _lastPostTick = Environment.TickCount & int.MaxValue;
-                                            await DoWebSocketAction(async ct => await watchSession.SendAsync(new ArraySegment<byte>(post), WebSocketMessageType.Text, true, ct), ct);
+                                                    data = new WatchSessionPostData()
+                                                    {
+                                                        color = color_,
+                                                        font = font_,
+                                                        isAnonymous = isAnonymous_ || _postAsAnonymous,
+                                                        position = position_,
+                                                        size = size_,
+                                                        text = text_,
+                                                        vpos = vpos
+                                                    },
+                                                    type = "postComment"
+                                                });
+                                                byte[] post = ms.ToArray();
+                                                Trace.WriteLine(Encoding.UTF8.GetString(post));
+                                                await DoWebSocketAction(async ct => await watchSession.SendAsync(new ArraySegment<byte>(post), WebSocketMessageType.Text, true, ct), ct);
+                                            }
                                         }
                                     }
                                 }
@@ -1163,9 +1285,8 @@ namespace jkcnsl
                                             if (DateTime.TryParse(serverTime.currentMs, CultureInfo.InvariantCulture, out d))
                                             {
                                                 serverUnixTime = d.ToUniversalTime() - new DateTime(1970, 1, 1);
-                                                serverUnixTimeTick = Environment.TickCount & int.MaxValue;
-                                                mixingInfo.nicovideoServerUnixTime = serverUnixTime;
-                                                mixingInfo.nicovideoServerUnixTimeTick = serverUnixTimeTick;
+                                                serverUnixTimeTick = Environment.TickCount64;
+                                                mixingInfo.SetNicovideoServerTime(serverUnixTime, serverUnixTimeTick);
                                             }
                                         }
                                     }
@@ -1199,10 +1320,9 @@ namespace jkcnsl
                                     wroteFirstChat = true;
                                 }
                                 // 混合時は不整合を避けるため片方のサーバ時刻をdate属性値に使う
-                                if (wroteLiveChat && mixingInfo.refugeServerUnixTime > TimeSpan.Zero)
+                                if (wroteLiveChat && mixingInfo.TryGetMixedTimestamp(isNicovideoSide: true, out TimeSpan mixedAt))
                                 {
-                                    at = mixingInfo.nicovideoServerUnixTime +
-                                         TimeSpan.FromMilliseconds(((Environment.TickCount & int.MaxValue) - mixingInfo.nicovideoServerUnixTimeTick) & int.MaxValue);
+                                    at = mixedAt;
                                 }
                                 var chat = chunkedMessage.message.chat;
                                 string mail = "";
@@ -1344,7 +1464,7 @@ namespace jkcnsl
                     int commentCount = 0;
                     bool commentConnected = false;
                     var serverUnixTime = TimeSpan.Zero;
-                    int serverUnixTimeTick = 0;
+                    long serverUnixTimeTick = 0;
                     bool wroteFirstChat = false;
                     bool wroteLiveChat = false;
 
@@ -1429,45 +1549,37 @@ namespace jkcnsl
                                             // 投稿拒否
                                             AddPostResult(1);
                                         }
-                                        else if ((((Environment.TickCount & int.MaxValue) - _lastPostTick) & int.MaxValue) < _postIntervalMsec)
-                                        {
-                                            // コメントはブロックされている(投稿間隔が短すぎる)
-                                            AddPostResult(5);
-                                        }
-                                        else if (_postMaxlen > 0 && text_.Length > _postMaxlen)
-                                        {
-                                            // コメント内容が長すぎる
-                                            AddPostResult(8);
-                                        }
-                                        else if (_postDropDuplicate && text_ == _lastPostComment)
-                                        {
-                                            // コメントはブロックされている(投稿コメントが前回と同じ)
-                                            AddPostResult(5);
-                                        }
                                         else
                                         {
-                                            // vposは10msec単位。内部時計のずれに影響されないようにサーバ時刻を基準に補正
-                                            int vpos = (int)(serverUnixTime - vposBaseUnixTime).TotalSeconds * 100 + (((Environment.TickCount & int.MaxValue) - serverUnixTimeTick) & int.MaxValue) / 10;
-                                            var ms = new MemoryStream();
-                                            jsWatchSessionPost.WriteValue(ms, new WatchSessionPost()
+                                            int limitStatus = TryAcquirePostRateLimit(text_);
+                                            if (limitStatus != 0)
                                             {
-                                                data = new WatchSessionPostData()
+                                                AddPostResult(limitStatus);
+                                            }
+                                            else
+                                            {
+                                                // vposは10msec単位。内部時計のずれに影響されないようにサーバ時刻を基準に補正
+                                                long elapsedMs = Environment.TickCount64 - serverUnixTimeTick;
+                                                int vpos = (int)((serverUnixTime - vposBaseUnixTime).TotalMilliseconds / 10.0) + (int)((elapsedMs > 0 ? elapsedMs : 0) / 10);
+                                                var ms = new MemoryStream();
+                                                jsWatchSessionPost.WriteValue(ms, new WatchSessionPost()
                                                 {
-                                                    color = color_,
-                                                    font = font_,
-                                                    isAnonymous = isAnonymous_ || _postAsAnonymous,
-                                                    position = position_,
-                                                    size = size_,
-                                                    text = text_,
-                                                    vpos = vpos
-                                                },
-                                                type = "postComment"
-                                            });
-                                            byte[] post = ms.ToArray();
-                                            Trace.WriteLine(Encoding.UTF8.GetString(post));
-                                            _lastPostComment = text_;
-                                            _lastPostTick = Environment.TickCount & int.MaxValue;
-                                            await DoWebSocketAction(async ct => await watchSession.SendAsync(new ArraySegment<byte>(post), WebSocketMessageType.Text, true, ct), ct);
+                                                    data = new WatchSessionPostData()
+                                                    {
+                                                        color = color_,
+                                                        font = font_,
+                                                        isAnonymous = isAnonymous_ || _postAsAnonymous,
+                                                        position = position_,
+                                                        size = size_,
+                                                        text = text_,
+                                                        vpos = vpos
+                                                    },
+                                                    type = "postComment"
+                                                });
+                                                byte[] post = ms.ToArray();
+                                                Trace.WriteLine(Encoding.UTF8.GetString(post));
+                                                await DoWebSocketAction(async ct => await watchSession.SendAsync(new ArraySegment<byte>(post), WebSocketMessageType.Text, true, ct), ct);
+                                            }
                                         }
                                     }
                                 }
@@ -1617,9 +1729,15 @@ namespace jkcnsl
                                             if (DateTime.TryParse(serverTime.currentMs, CultureInfo.InvariantCulture, out d))
                                             {
                                                 serverUnixTime = d.ToUniversalTime() - new DateTime(1970, 1, 1);
-                                                serverUnixTimeTick = Environment.TickCount & int.MaxValue;
-                                                mixingInfo.refugeServerUnixTime = serverUnixTime;
-                                                mixingInfo.refugeServerUnixTimeTick = serverUnixTimeTick;
+                                                serverUnixTimeTick = Environment.TickCount64;
+                                                if (suppressXRefuge)
+                                                {
+                                                    mixingInfo.SetNicovideoServerTime(serverUnixTime, serverUnixTimeTick);
+                                                }
+                                                else
+                                                {
+                                                    mixingInfo.SetRefugeServerTime(serverUnixTime, serverUnixTimeTick);
+                                                }
                                             }
                                         }
                                     }
@@ -1665,10 +1783,9 @@ namespace jkcnsl
                                     wroteFirstChat = true;
                                 }
                                 // 混合時は不整合を避けるため片方のサーバ時刻をdate属性値に使う
-                                if (wroteLiveChat && mixingInfo.nicovideoServerUnixTime > TimeSpan.Zero)
+                                if (wroteLiveChat && mixingInfo.TryGetMixedTimestamp(isNicovideoSide: suppressXRefuge, out TimeSpan mixedAt))
                                 {
-                                    at = mixingInfo.nicovideoServerUnixTime +
-                                         TimeSpan.FromMilliseconds(((Environment.TickCount & int.MaxValue) - mixingInfo.nicovideoServerUnixTimeTick) & int.MaxValue);
+                                    at = mixedAt;
                                 }
                                 // インポートされたコメントを区別する
                                 // 旧形式: user_idが"nicolive:"で始まる、新形式(NX-Jikkyo): threadがrefuge自身のthread_idで始まらない
@@ -1692,7 +1809,7 @@ namespace jkcnsl
                                         (message.chat.premium != 0 ? " premium=\"" + (long)message.chat.premium + "\"" : "") +
                                         (message.chat.anonymity != 0 ? " anonymity=\"" + (long)message.chat.anonymity + "\"" : "") +
                                         // NX-Jikkyoは過去ログAPIの形式にする。他はさしあたりx_refuge属性をつける
-                                        (userIdPos > 0 ? "" : isNxJikkyo ? " nx_jikkyo=\"1\"" : (!suppressXRefuge ? " x_refuge=\"1\"" : "")) +
+                                        (isForwarded ? "" : isNxJikkyo ? " nx_jikkyo=\"1\"" : (!suppressXRefuge ? " x_refuge=\"1\"" : "")) +
                                         ">" + HtmlEncodeAmpLtGt(message.chat.content ?? "") + "</chat>").Replace("\n", "&#10;").Replace("\r", "&#13;"));
                                 }
                             }
@@ -1707,16 +1824,14 @@ namespace jkcnsl
                                     (!suppressXRefuge ? " x_refuge=\"1\"" : "") +
                                     ">" + HtmlEncodeAmpLtGt(message.thread.content ?? "") + "</thread>").Replace("\n", "&#10;").Replace("\r", "&#13;"));
                                 serverUnixTime = TimeSpan.FromSeconds((long)message.thread.server_time);
-                                serverUnixTimeTick = Environment.TickCount & int.MaxValue;
+                                serverUnixTimeTick = Environment.TickCount64;
                                 if (suppressXRefuge)
                                 {
-                                    mixingInfo.nicovideoServerUnixTime = serverUnixTime;
-                                    mixingInfo.nicovideoServerUnixTimeTick = serverUnixTimeTick;
+                                    mixingInfo.SetNicovideoServerTime(serverUnixTime, serverUnixTimeTick);
                                 }
                                 else
                                 {
-                                    mixingInfo.refugeServerUnixTime = serverUnixTime;
-                                    mixingInfo.refugeServerUnixTimeTick = serverUnixTimeTick;
+                                    mixingInfo.SetRefugeServerTime(serverUnixTime, serverUnixTimeTick);
                                 }
                             }
                             commentCount = 0;
