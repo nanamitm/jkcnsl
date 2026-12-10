@@ -44,8 +44,7 @@ namespace jkcnsl
                     {
                         AutomaticDecompression = DecompressionMethods.All,
                         UseCookies = false
-                    }) { Timeout = TimeSpan.FromSeconds(Settings.Instance.http_get_timeout_sec == 0 ? HttpGetTimeoutSec :
-                             Math.Min(Math.Max(Settings.Instance.http_get_timeout_sec, HttpGetTimeoutSec * 0.1), HttpGetTimeoutSec * 10.0)) };
+                    }) { Timeout = Timeout.InfiniteTimeSpan };
                 }
                 return _httpClientInstance;
             }
@@ -266,8 +265,15 @@ namespace jkcnsl
                                         if (!string.IsNullOrEmpty(cacheUrl))
                                         {
                                             // キャッシュサーバー経由: 避難所プロトコルで接続
-                                            string refugeUrl = cacheUrl.TrimEnd('/') + "/watch/" + arg[0];
-                                            ResponseLines.Add(await GetRefugeStreamAsync(refugeUrl, commands, new StreamMixingInfo(), quitCts.Token, suppressXRefuge: true, useCacheAuthentication: true));
+                                            if (!Regex.IsMatch(arg[0], "^(?:ch|co|lv)[0-9]+$"))
+                                            {
+                                                ResponseLines.Add("!");
+                                            }
+                                            else
+                                            {
+                                                string refugeUrl = cacheUrl.TrimEnd('/') + "/watch/" + arg[0];
+                                                ResponseLines.Add(await GetRefugeStreamAsync(refugeUrl, commands, new StreamMixingInfo(), quitCts.Token, suppressXRefuge: true, useCacheAuthentication: true));
+                                            }
                                         }
                                         else
                                         {
@@ -346,8 +352,8 @@ namespace jkcnsl
                                                 ResponseLines.Add("-nicovideo_cookie " + Settings.Instance.nicovideo_cookie);
                                             }
                                             ResponseLines.Add("-useragent " + (Settings.Instance.useragent ?? UserAgent));
-                                            ResponseLines.Add("-http_get_timeout_sec " + (Settings.Instance.http_get_timeout_sec == 0 ? HttpGetTimeoutSec : Settings.Instance.http_get_timeout_sec));
-                                            ResponseLines.Add("-web_socket_timeout_sec " + (Settings.Instance.web_socket_timeout_sec == 0 ? WebSocketTimeoutSec : Settings.Instance.web_socket_timeout_sec));
+                                            ResponseLines.Add("-http_get_timeout_sec " + (Settings.Instance.http_get_timeout_sec == 0 ? HttpGetTimeoutSec : Settings.Instance.http_get_timeout_sec).ToString(CultureInfo.InvariantCulture));
+                                            ResponseLines.Add("-web_socket_timeout_sec " + (Settings.Instance.web_socket_timeout_sec == 0 ? WebSocketTimeoutSec : Settings.Instance.web_socket_timeout_sec).ToString(CultureInfo.InvariantCulture));
                                             if (Settings.Instance.cache_server_url != null)
                                             {
                                                 ResponseLines.Add("-cache_server_url " + Settings.Instance.cache_server_url);
@@ -366,11 +372,11 @@ namespace jkcnsl
                                     {
                                         // 設定を変更
                                         double d;
-                                        if (arg[0] == "nicovideo_cookie")
+                                        if (arg[0] == "nicovideo_cookie" && !ContainsControlChars(arg[1]))
                                         {
                                             Settings.Instance.nicovideo_cookie = arg[1];
                                         }
-                                        else if (arg[0] == "useragent")
+                                        else if (arg[0] == "useragent" && !string.IsNullOrEmpty(arg[1]) && !ContainsControlChars(arg[1]))
                                         {
                                             Settings.Instance.useragent = arg[1];
                                         }
@@ -378,15 +384,15 @@ namespace jkcnsl
                                         {
                                             Settings.Instance.cache_server_url = arg[1];
                                         }
-                                        else if (arg[0] == "cache_commentable")
+                                        else if (arg[0] == "cache_commentable" && (arg[1] == "true" || arg[1] == "false"))
                                         {
                                             Settings.Instance.cache_commentable = arg[1] == "true";
                                         }
-                                        else if (arg[0] == "http_get_timeout_sec" && double.TryParse(arg[1], out d))
+                                        else if (arg[0] == "http_get_timeout_sec" && double.TryParse(arg[1], NumberStyles.Float, CultureInfo.InvariantCulture, out d) && double.IsFinite(d))
                                         {
                                             Settings.Instance.http_get_timeout_sec = Math.Min(Math.Max(d, HttpGetTimeoutSec * 0.1), HttpGetTimeoutSec * 10.0);
                                         }
-                                        else if (arg[0] == "web_socket_timeout_sec" && double.TryParse(arg[1], out d))
+                                        else if (arg[0] == "web_socket_timeout_sec" && double.TryParse(arg[1], NumberStyles.Float, CultureInfo.InvariantCulture, out d) && double.IsFinite(d))
                                         {
                                             Settings.Instance.web_socket_timeout_sec = Math.Min(Math.Max(d, WebSocketTimeoutSec * 0.1), WebSocketTimeoutSec * 10.0);
                                         }
@@ -765,8 +771,15 @@ namespace jkcnsl
                     bool failed;
                     if (!string.IsNullOrEmpty(cacheUrl))
                     {
-                        string cacheRefugeUrl = cacheUrl.TrimEnd('/') + "/watch/" + lvId;
-                        failed = await GetRefugeStreamAsync(cacheRefugeUrl, nicovideoCommands, mixingInfo, ct, suppressXRefuge: true, useCacheAuthentication: true) != ".";
+                        if (!Regex.IsMatch(lvId, "^(?:ch|co|lv)[0-9]+$"))
+                        {
+                            failed = true;
+                        }
+                        else
+                        {
+                            string cacheRefugeUrl = cacheUrl.TrimEnd('/') + "/watch/" + lvId;
+                            failed = await GetRefugeStreamAsync(cacheRefugeUrl, nicovideoCommands, mixingInfo, ct, suppressXRefuge: true, useCacheAuthentication: true) != ".";
+                        }
                     }
                     else
                     {
@@ -1864,24 +1877,42 @@ namespace jkcnsl
             return ".";
         }
 
+        static bool ContainsControlChars(string s)
+        {
+            return s != null && s.Any(c => char.IsControl(c));
+        }
+
+        static double ClampTimeoutSec(double value, int defaultSec)
+        {
+            return (!double.IsFinite(value) || value <= 0) ? defaultSec : Math.Min(Math.Max(value, defaultSec * 0.1), defaultSec * 10.0);
+        }
+
         static async Task<string> HttpClientGetStringAsync(string requestUri, string cookie, CancellationToken ct)
         {
-            HttpClientInstance.DefaultRequestHeaders.Clear();
-            HttpClientInstance.DefaultRequestHeaders.ConnectionClose = true;
-            HttpClientInstance.DefaultRequestHeaders.Add("User-Agent", Settings.Instance.useragent ?? UserAgent);
-            // Add()だと値に無駄なスペースが挿入されるため
-            HttpClientInstance.DefaultRequestHeaders.TryAddWithoutValidation("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8");
-            // ユーザーがブラウザで直接アクセスするようなコンテキスト
-            HttpClientInstance.DefaultRequestHeaders.Add("Cache-Control", "no-cache");
-            HttpClientInstance.DefaultRequestHeaders.Add("Sec-Fetch-Dest", "document");
-            HttpClientInstance.DefaultRequestHeaders.Add("Sec-Fetch-Mode", "navigate");
-            HttpClientInstance.DefaultRequestHeaders.Add("Sec-Fetch-Site", "none");
-            HttpClientInstance.DefaultRequestHeaders.Add("Sec-Fetch-User", "?1");
-            if (cookie.Length > 0)
+            using (var req = new HttpRequestMessage(HttpMethod.Get, requestUri))
+            using (var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
             {
-                HttpClientInstance.DefaultRequestHeaders.Add("Cookie", cookie);
+                req.Headers.ConnectionClose = true;
+                req.Headers.TryAddWithoutValidation("User-Agent", Settings.Instance.useragent ?? UserAgent);
+                // Add()だと値に無駄なスペースが挿入されるため
+                req.Headers.TryAddWithoutValidation("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8");
+                // ユーザーがブラウザで直接アクセスするようなコンテキスト
+                req.Headers.TryAddWithoutValidation("Cache-Control", "no-cache");
+                req.Headers.TryAddWithoutValidation("Sec-Fetch-Dest", "document");
+                req.Headers.TryAddWithoutValidation("Sec-Fetch-Mode", "navigate");
+                req.Headers.TryAddWithoutValidation("Sec-Fetch-Site", "none");
+                req.Headers.TryAddWithoutValidation("Sec-Fetch-User", "?1");
+                if (!string.IsNullOrEmpty(cookie))
+                {
+                    req.Headers.TryAddWithoutValidation("Cookie", cookie);
+                }
+                linkedCts.CancelAfter(TimeSpan.FromSeconds(ClampTimeoutSec(Settings.Instance.http_get_timeout_sec, HttpGetTimeoutSec)));
+                using (HttpResponseMessage resp = await HttpClientInstance.SendAsync(req, HttpCompletionOption.ResponseContentRead, linkedCts.Token))
+                {
+                    resp.EnsureSuccessStatusCode();
+                    return await resp.Content.ReadAsStringAsync(linkedCts.Token);
+                }
             }
-            return await HttpClientInstance.GetStringAsync(requestUri, ct);
         }
 
         static string HtmlEncodeAmpLtGt(string s, bool encodeQuot = false)
@@ -1932,8 +1963,7 @@ namespace jkcnsl
         {
             using (var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
             {
-                linkedCts.CancelAfter(TimeSpan.FromSeconds(Settings.Instance.web_socket_timeout_sec == 0 ? WebSocketTimeoutSec :
-                    Math.Min(Math.Max(Settings.Instance.web_socket_timeout_sec, WebSocketTimeoutSec * 0.1), WebSocketTimeoutSec * 10.0)));
+                linkedCts.CancelAfter(TimeSpan.FromSeconds(ClampTimeoutSec(Settings.Instance.web_socket_timeout_sec, WebSocketTimeoutSec)));
                 // タイムアウト時はここでOperationCanceledExceptionなどが飛ぶ
                 // TimeoutExceptionあたりに変換したほうが分かりやすいが今のところ不都合はないのでそのまま
                 await actionAsync(linkedCts.Token);
