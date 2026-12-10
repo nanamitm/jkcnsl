@@ -4,7 +4,6 @@ from pathlib import Path
 from datetime import datetime, timezone, timedelta
 
 REPO = Path(__file__).resolve().parents[2]
-ROOT = Path(tempfile.mkdtemp(prefix='jkcnsl-integration-'))
 # Set JKCNSL_TEST_EXE to test a published executable (e.g. a trimmed release build)
 # instead of building and running bin/Release/net10.0/jkcnsl.dll.
 TEST_EXE = os.environ.get('JKCNSL_TEST_EXE')
@@ -31,18 +30,24 @@ def write_pipe(name, data):
 
 class Mock:
     def __init__(self):
+        self.lock=threading.Lock()
         self.sock=socket.socket(); self.sock.bind(('127.0.0.1',0)); self.sock.listen()
         self.port=self.sock.getsockname()[1]; self.messages=[]; self.errors=[]; self.connections=[]; self.post_errors=[]
         threading.Thread(target=self.accept,daemon=True).start()
+    def snapshot_messages(self):
+        with self.lock: return list(self.messages)
+    def snapshot_errors(self):
+        with self.lock: return list(self.errors)
     def accept(self):
         while True:
             try: conn,_=self.sock.accept()
             except OSError: return
-            self.connections.append(conn)
+            with self.lock: self.connections.append(conn)
             threading.Thread(target=self.handle,args=(conn,),daemon=True).start()
     def close(self):
         self.sock.close()
-        for conn in self.connections:
+        with self.lock: conns = list(self.connections)
+        for conn in conns:
             try: conn.shutdown(socket.SHUT_RDWR)
             except OSError: pass
             conn.close()
@@ -78,7 +83,7 @@ class Mock:
                 c.sendall((reply+'\r\n').encode())
                 op,data=self.recv(c)
                 value=json.loads(data)
-                self.messages.append((path,value))
+                with self.lock: self.messages.append((path,value))
                 channel=path.rsplit('/',1)[1]
                 now=datetime.now(timezone.utc)
                 if path.startswith('/watch/'):
@@ -92,48 +97,68 @@ class Mock:
                     if op==8:
                         self.frame(c,data,8); return
                     if op!=1 or not data: continue
-                    value=json.loads(data); self.messages.append((path,value))
+                    value=json.loads(data)
+                    with self.lock:
+                        self.messages.append((path,value))
+                        error = self.post_errors.pop(0) if (isinstance(value,dict) and value.get('type')=='postComment' and self.post_errors) else None
                     if isinstance(value,dict) and value.get('type')=='postComment':
-                        error = self.post_errors.pop(0) if self.post_errors else None
                         self.frame(c, {'type':'error','data':{'code':error}} if error else
                             {'type':'postCommentResult','data':{}})
             except (EOFError,ConnectionError,OSError): pass
-            except Exception as e: self.errors.append(str(e))
+            except Exception as e:
+                with self.lock: self.errors.append(str(e))
 
 class Client:
-    def __init__(self,name,settings):
-        self.folder=Path(tempfile.mkdtemp(prefix=name+'-',dir=ROOT))
+    def __init__(self,name,settings,root):
+        self.folder=Path(tempfile.mkdtemp(prefix=name+'-',dir=root))
         (self.folder/'jkcnsl.json').write_text(json.dumps(settings))
         self.out=[]; self.err=[]
     def start(self,*args):
         self.pipe_name = args[args.index('-n') + 1] if '-n' in args else None
         self.p=subprocess.Popen(EXE+['-d',str(self.folder)]+list(args),stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,encoding='utf-8',errors='replace')
-        self.t1=threading.Thread(target=lambda:self.out.extend(self.p.stdout)); self.t2=threading.Thread(target=lambda:self.err.extend(self.p.stderr)); self.t1.start(); self.t2.start()
+        self.t1=threading.Thread(target=lambda:self.out.extend(self.p.stdout),daemon=True); self.t2=threading.Thread(target=lambda:self.err.extend(self.p.stderr),daemon=True); self.t1.start(); self.t2.start()
     def send(self,line): self.p.stdin.write(line+'\n'); self.p.stdin.flush()
     def close(self):
-        if self.p.poll() is None:
-            if self.pipe_name: write_pipe(self.pipe_name, b'q\n')
-            else: self.send('q')
-        self.p.wait(timeout=12); self.t1.join(); self.t2.join()
-        self.p.stdin.close(); self.p.stdout.close(); self.p.stderr.close()
+        try:
+            if self.p.poll() is None:
+                try:
+                    if self.pipe_name: write_pipe(self.pipe_name, b'q\n')
+                    else: self.send('q')
+                except OSError:
+                    pass
+            try:
+                self.p.wait(timeout=12)
+            except subprocess.TimeoutExpired:
+                self.p.kill()
+                self.p.wait(timeout=5)
+                raise
+        finally:
+            if self.p.poll() is None:
+                self.p.kill()
+                self.p.wait(timeout=5)
+            self.t1.join(timeout=5); self.t2.join(timeout=5)
+            for stream in (self.p.stdin, self.p.stdout, self.p.stderr):
+                try: stream.close()
+                except OSError: pass
 
 class CliTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        cls.root = Path(tempfile.mkdtemp(prefix='jkcnsl-integration-'))
+        cls.addClassCleanup(shutil.rmtree, cls.root, ignore_errors=True)
         if not TEST_EXE:
             subprocess.run(['dotnet', 'build', str(REPO / 'jkcnsl.csproj'), '-c', 'Release', '--nologo'], check=True)
 
-    @classmethod
-    def tearDownClass(cls):
-        shutil.rmtree(ROOT)
-
     def mock(self):
         server = Mock()
-        self.addCleanup(server.close)
+        def cleanup():
+            server.close()
+            self.assertEqual(server.snapshot_errors(), [])
+        self.addCleanup(cleanup)
         return server
 
     def client(self, settings):
-        return Client(self._testMethodName, settings)
+        return Client(self._testMethodName, settings, self.root)
 
     def start(self, client, *args):
         client.start(*args)
@@ -178,8 +203,8 @@ class CliTests(unittest.TestCase):
         self.set_fake_cookie(client)
         self.start(client)
         client.send(f'R2 ws://127.0.0.1:{server.port}/watch/jk1 ch123')
-        self.assertTrue(wait(lambda: sum(path.startswith('/watch/') for path, _ in server.messages) >= 2))
-        starts = {path: msg['data'] for path, msg in server.messages if path.startswith('/watch/')}
+        self.assertTrue(wait(lambda: {'/watch/jk1', '/watch/ch123'}.issubset({path for path, msg in server.snapshot_messages() if isinstance(msg, dict) and msg.get('type') == 'startWatching'})))
+        starts = {path: msg['data'] for path, msg in server.snapshot_messages() if isinstance(msg, dict) and msg.get('type') == 'startWatching'}
         self.assertEqual(starts['/watch/ch123']['cookie'], 'user_session=LOCAL_REVIEW_SENTINEL')
         self.assertNotIn('cookie', starts['/watch/jk1'])
 

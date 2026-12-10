@@ -12,6 +12,7 @@ permissions:
 jobs:
   build:
     runs-on: windows-2022
+    timeout-minutes: 20
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -40,9 +41,13 @@ jobs:
 
       - name: Create ZIP
         shell: pwsh
+        env:
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          RUN_NUMBER: ${{ github.run_number }}
         run: |
-          $tag = '${{ github.ref_name }}'
-          if ('${{ github.ref_type }}' -ne 'tag') { $tag = 'manual-${{ github.run_number }}' }
+          $tag = if ($env:REF_TYPE -eq 'tag') { $env:REF_NAME } else { "manual-$($env:RUN_NUMBER)" }
+          $tag = $tag -replace '[^0-9A-Za-z._-]', '-'
           Compress-Archive -Path 'dist/jkcnsl' -DestinationPath "dist/jkcnsl-windows-x64-$tag.zip"
 
       - name: Upload workflow artifact

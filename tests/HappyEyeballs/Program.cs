@@ -90,16 +90,21 @@ await Run("Failure of all addresses reports the connection error", async () =>
 await Run("Overall timeout cancels active and delayed attempts", async () =>
 {
     int starts = 0, canceled = 0;
-    using var cts = new CancellationTokenSource(100);
+    var firstStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    using var cts = new CancellationTokenSource();
+    Task connectTask = HappyEyeballsConnector.ConnectAsync(new[] { v6, v4 }, 443, async (ep, ct) =>
+    {
+        Interlocked.Increment(ref starts);
+        firstStarted.TrySetResult();
+        try { await Task.Delay(Timeout.Infinite, ct); }
+        finally { if (ct.IsCancellationRequested) Interlocked.Increment(ref canceled); }
+        return new MemoryStream();
+    }, cts.Token);
+    await firstStarted.Task;
+    cts.Cancel();
     try
     {
-        await HappyEyeballsConnector.ConnectAsync(new[] { v6, v4 }, 443, async (ep, ct) =>
-        {
-            starts++;
-            try { await Task.Delay(Timeout.Infinite, ct); }
-            finally { if (ct.IsCancellationRequested) canceled++; }
-            return new MemoryStream();
-        }, cts.Token);
+        await connectTask;
         throw new Exception("Expected cancellation");
     }
     catch (OperationCanceledException) { Check(starts == 1 && canceled == 1); }
@@ -196,15 +201,24 @@ await Run("Real WebSocket handshake retains headers, subprotocol, and frame deli
             "\r\nSec-WebSocket-Protocol: msg.nicovideo.jp#json\r\n\r\n"), timeout.Token);
         await stream.WriteAsync(new byte[] { 0x81, 2, (byte)'o', (byte)'k' }, timeout.Token);
     });
-    using var invoker = HappyEyeballsConnector.CreateInvoker();
-    using var ws = new ClientWebSocket();
-    ws.Options.SetRequestHeader("Origin", "https://example.test");
-    ws.Options.SetRequestHeader("User-Agent", "jkcnsl-test");
-    ws.Options.AddSubProtocol("msg.nicovideo.jp#json");
-    await ws.ConnectAsync(new Uri($"ws://127.0.0.1:{port}/watch/test"), invoker, timeout.Token);
-    byte[] buffer = new byte[32];
-    var frame = await ws.ReceiveAsync(new ArraySegment<byte>(buffer), timeout.Token);
-    Check(Encoding.ASCII.GetString(buffer, 0, frame.Count) == "ok");
+    try
+    {
+        using var invoker = HappyEyeballsConnector.CreateInvoker();
+        using var ws = new ClientWebSocket();
+        ws.Options.SetRequestHeader("Origin", "https://example.test");
+        ws.Options.SetRequestHeader("User-Agent", "jkcnsl-test");
+        ws.Options.AddSubProtocol("msg.nicovideo.jp#json");
+        await ws.ConnectAsync(new Uri($"ws://127.0.0.1:{port}/watch/test"), invoker, timeout.Token);
+        byte[] buffer = new byte[32];
+        var frame = await ws.ReceiveAsync(new ArraySegment<byte>(buffer), timeout.Token);
+        Check(Encoding.ASCII.GetString(buffer, 0, frame.Count) == "ok");
+    }
+    catch
+    {
+        timeout.Cancel();
+        try { await server; } catch { }
+        throw;
+    }
     await server;
 });
 
@@ -230,18 +244,27 @@ await Run("TLS still rejects an untrusted server certificate", async () =>
         }
         catch (Exception e) when (e is IOException || e is AuthenticationException) { }
     });
-    using var invoker = HappyEyeballsConnector.CreateInvoker();
-    using var ws = new ClientWebSocket();
     try
     {
-        await ws.ConnectAsync(new Uri($"wss://127.0.0.1:{port}/"), invoker, timeout.Token);
-        throw new Exception("An untrusted certificate was accepted");
+        using var invoker = HappyEyeballsConnector.CreateInvoker();
+        using var ws = new ClientWebSocket();
+        try
+        {
+            await ws.ConnectAsync(new Uri($"wss://127.0.0.1:{port}/"), invoker, timeout.Token);
+            throw new Exception("An untrusted certificate was accepted");
+        }
+        catch (WebSocketException e)
+        {
+            Exception cause = e;
+            while (cause != null && cause is not AuthenticationException) cause = cause.InnerException;
+            Check(cause is AuthenticationException, "Expected a TLS validation failure: " + e);
+        }
     }
-    catch (WebSocketException e)
+    catch
     {
-        Exception cause = e;
-        while (cause != null && cause is not AuthenticationException) cause = cause.InnerException;
-        Check(cause is AuthenticationException, "Expected a TLS validation failure: " + e);
+        timeout.Cancel();
+        try { await server; } catch { }
+        throw;
     }
     await server;
 });
