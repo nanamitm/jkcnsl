@@ -829,7 +829,10 @@ namespace jkcnsl
                         {
                             if (!closed)
                             {
-                                await DoWebSocketAction(async ct => await watchSession.CloseAsync(WebSocketCloseStatus.NormalClosure, "", ct), ct);
+                                if (watchSession.State == WebSocketState.Open || watchSession.State == WebSocketState.CloseReceived)
+                                {
+                                    await DoWebSocketAction(async ct => await watchSession.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "", ct), ct);
+                                }
                                 closed = true;
                             }
                         };
@@ -944,7 +947,7 @@ namespace jkcnsl
                             {
                                 WebSocketReceiveResult ret = await watchRecvTask;
                                 watchRecvTask = null;
-                                if (ret.MessageType != WebSocketMessageType.Text || watchCount + ret.Count >= watchBuf.Length)
+                                if (ret.MessageType != WebSocketMessageType.Text || watchCount + ret.Count > watchBuf.Length || (watchCount + ret.Count == watchBuf.Length && !ret.EndOfMessage))
                                 {
                                     // 終了または処理できないフレーム。閉じる
                                     await gracefulClose();
@@ -1363,11 +1366,14 @@ namespace jkcnsl
                         {
                             if (!closed)
                             {
-                                if (commentRecvTask != null)
+                                if (commentConnected && (commentSession.State == WebSocketState.Open || commentSession.State == WebSocketState.CloseReceived))
                                 {
-                                    await DoWebSocketAction(async ct => await commentSession.CloseAsync(WebSocketCloseStatus.NormalClosure, "", ct), ct);
+                                    await DoWebSocketAction(async ct => await commentSession.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "", ct), ct);
                                 }
-                                await DoWebSocketAction(async ct => await watchSession.CloseAsync(WebSocketCloseStatus.NormalClosure, "", ct), ct);
+                                if (watchSession.State == WebSocketState.Open || watchSession.State == WebSocketState.CloseReceived)
+                                {
+                                    await DoWebSocketAction(async ct => await watchSession.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "", ct), ct);
+                                }
                                 closed = true;
                             }
                         };
@@ -1476,7 +1482,7 @@ namespace jkcnsl
                             {
                                 WebSocketReceiveResult ret = await watchRecvTask;
                                 watchRecvTask = null;
-                                if (ret.MessageType != WebSocketMessageType.Text || watchCount + ret.Count >= watchBuf.Length)
+                                if (ret.MessageType != WebSocketMessageType.Text || watchCount + ret.Count > watchBuf.Length || (watchCount + ret.Count == watchBuf.Length && !ret.EndOfMessage))
                                 {
                                     // 終了または処理できないフレーム。閉じる
                                     await gracefulClose();
@@ -1491,7 +1497,7 @@ namespace jkcnsl
                             {
                                 WebSocketReceiveResult ret = await commentRecvTask;
                                 commentRecvTask = null;
-                                if (ret.MessageType != WebSocketMessageType.Text || commentCount + ret.Count >= commentBuf.Length)
+                                if (ret.MessageType != WebSocketMessageType.Text || commentCount + ret.Count > commentBuf.Length || (commentCount + ret.Count == commentBuf.Length && !ret.EndOfMessage))
                                 {
                                     // 終了または処理できないフレーム。閉じる
                                     await gracefulClose();
